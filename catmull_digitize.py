@@ -20,7 +20,7 @@ from qgis.PyQt.QtWidgets import QAction, QActionGroup, QMenu, QToolButton, QWidg
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateTransform, QgsCsException, QgsFeature, QgsVectorLayerUtils,
                        QgsFeatureRequest, QgsGeometry, QgsLineString, QgsMessageLog, QgsPoint,
                        QgsPointLocator, QgsPointXY, QgsProject, QgsSettings, QgsTracer,
-                       QgsVectorLayer)
+                       QgsVectorLayer, QgsWkbTypes)
 from qgis.gui import (QgsGui, QgsMapCanvasTracer, QgsMapToolCapture, QgsRubberBand,
                       QgsSnapIndicator, QgsVertexMarker)
 
@@ -1420,7 +1420,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                     inter = g.intersection(delta)
                     if inter is None or inter.isEmpty():
                         continue
-                    if inter.area() >= delta_area * 0.999:
+                    if mode == 'give' and inter.area() >= delta_area * 0.999:
                         # a polygon that simply covers the strip (e.g. a map-sheet index layer) is not a neighbour
                         continue
                     if inter.area() > 0:
@@ -1440,6 +1440,36 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             result = self._coerce(result, best_layer)
             if result is not None:
                 best_layer.changeGeometry(best.id(), result)
+
+    def _lineEndsInside(self, polygon, points):
+        """True when the reshape line starts and ends inside the polygon (QGIS reshape rejects these)."""
+        try:
+            if len(points) < 3 or polygon.isEmpty():
+                return False
+            a = QgsGeometry.fromPointXY(QgsPointXY(points[0]))
+            b = QgsGeometry.fromPointXY(QgsPointXY(points[-1]))
+            return polygon.contains(a) and polygon.contains(b)
+        except Exception:
+            return False
+
+    def _loopUnion(self, polygon, points):
+        """Fallback reshape for a line drawn inside->inside: close the line into a ring and union it
+        with the polygon, which expands the polygon over the area enclosed by the drawn line."""
+        try:
+            ring = [QgsPointXY(p) for p in points]
+            loop = QgsGeometry.fromPolygonXY([ring])
+            if loop is None or loop.isEmpty():
+                return None
+            if not loop.isGeosValid():
+                loop = loop.makeValid()
+                if loop is None or loop.isEmpty():
+                    return None
+            merged = QgsGeometry(polygon).combine(loop)
+            if merged is None or merged.isEmpty():
+                return None
+            return merged
+        except Exception:
+            return None
 
     def _reshape(self, layer, line):
         points = self._lineOf(line)
@@ -1465,9 +1495,20 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         for feature in features:
             old_geometry = QgsGeometry(feature.geometry())
             geometry = QgsGeometry(old_geometry)
+            loop_used = False
             if geometry.reshapeGeometry(reshape_line) != Qgis.GeometryOperationResult.Success:
-                continue
-            if polygon_layer:
+                # QGIS reshapeGeometry needs both ends of the line outside the polygon. A line drawn
+                # from inside the polygon (and back inside) is a valid reshape intention too: close
+                # the drawn line to a ring and union it, so the polygon expands over the drawn area.
+                if polygon_layer and self._lineEndsInside(old_geometry, points):
+                    alt = self._loopUnion(old_geometry, points)
+                    if alt is None:
+                        continue
+                    geometry = alt
+                    loop_used = True
+                else:
+                    continue
+            if polygon_layer and not loop_used:
                 geometry = self._avoidIntersections(geometry, layer, feature.id(), blockers)
                 if geometry.isEmpty():
                     continue
