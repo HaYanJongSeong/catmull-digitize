@@ -1378,6 +1378,19 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 reshaped += 1
         if reshaped:
             layer.endEditCommand()
+            if QgsProject.instance().topologicalEditing():
+                # as the native reshape tool: add the vertices of the reshape line (the clicked nodes, not the
+                # sampled spline vertices) to the other editable layers
+                try:
+                    raw = [QgsPointXY(n.x, n.y) for n in self.nodes]
+                    if raw:
+                        xform = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), layer.crs(),
+                                                       QgsProject.instance())
+                        if not xform.isShortCircuited():
+                            raw = [xform.transform(point) for point in raw]
+                        self._topologicalPoints(QgsGeometry.fromMultiPointXY(raw))
+                except Exception:
+                    pass
             return True
         layer.destroyEditCommand()
         self._bar().pushMessage(tr("No feature reshaped"),
