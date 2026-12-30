@@ -1105,8 +1105,34 @@ class CatmullDigitizeTool(QgsMapToolCapture):
     def _defaultM(self):
         return self.defaultMValue() if hasattr(self, "defaultMValue") else 0.0
 
+    def _polygonal(self, geometry):
+        """Keep only the polygonal part of a geometry: union/difference/makeValid may return a
+        GeometryCollection (polygons + lines), which a polygon layer cannot store."""
+        try:
+            if geometry is None or geometry.isEmpty():
+                return geometry
+            if 'Polygon' in QgsWkbTypes.displayString(geometry.wkbType()):
+                return geometry
+            parts = geometry.asGeometryCollection()
+            if not parts:
+                return None
+            merged = None
+            for part in parts:
+                if 'Polygon' not in QgsWkbTypes.displayString(part.wkbType()):
+                    continue
+                merged = part if merged is None else merged.combine(part)
+            return merged
+        except Exception:
+            return geometry
+
     def _coerce(self, geometry, layer):
         """Convert to the layer geometry type (single/multi, Z, M)."""
+        if geometry is None:
+            return None
+        if layer.geometryType() == Qgis.GeometryType.Polygon:
+            geometry = self._polygonal(geometry)
+            if geometry is None:
+                return None
         parts = geometry.coerceToType(layer.wkbType(), self._defaultZ(), self._defaultM())
         if not parts:
             return None
