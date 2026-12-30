@@ -1127,24 +1127,26 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             return list(project.avoidIntersectionsLayers())
         return []
 
-    def _avoidIntersections(self, geometry, layer, ignore_fid=None):
-        """Remove from a polygon the parts overlapping the "avoid intersections" layers."""
-        if geometry.type() != Qgis.GeometryType.Polygon:
-            return geometry
+    def _avoidBlockers(self, layer, bbox):
+        """Fetch once (and transform to the layer CRS) the polygon features of the avoid-intersection layers
+        intersecting bbox. Repeated provider queries per candidate feature made reshape very slow."""
+        blockers = []
+        if bbox is None or bbox.isNull() or bbox.isEmpty():
+            return blockers
         project = QgsProject.instance()
         for other in self._avoidLayers(layer):
-            if not isinstance(other, QgsVectorLayer) or other.geometryType() != Qgis.GeometryType.Polygon:
+            if not isinstance(other, QgsVectorLayer) or not other.isValid():
+                continue
+            if other.geometryType() != Qgis.GeometryType.Polygon:
                 continue
             to_other = QgsCoordinateTransform(layer.crs(), other.crs(), project)
             to_layer = QgsCoordinateTransform(other.crs(), layer.crs(), project)
             try:
-                rect = to_other.transformBoundingBox(geometry.boundingBox())
+                rect = to_other.transformBoundingBox(bbox)
             except QgsCsException:
                 continue
             request = QgsFeatureRequest().setFilterRect(rect).setNoAttributes()
             for feature in other.getFeatures(request):
-                if other is layer and feature.id() == ignore_fid:
-                    continue
                 g = QgsGeometry(feature.geometry())
                 if g.isNull():
                     continue
@@ -1152,8 +1154,25 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                     g.transform(to_layer)
                 except QgsCsException:
                     continue
-                if g.intersects(geometry):
-                    geometry = geometry.difference(g)
+                blockers.append((other, feature.id(), g, g.boundingBox()))
+        return blockers
+
+    def _avoidIntersections(self, geometry, layer, ignore_fid=None, blockers=None):
+        """Remove from a polygon the parts overlapping the "avoid intersections" layers."""
+        if geometry.type() != Qgis.GeometryType.Polygon:
+            return geometry
+        if blockers is None:
+            blockers = self._avoidBlockers(layer, geometry.boundingBox())
+        box = geometry.boundingBox()
+        for other, fid, g, gbox in blockers:
+            if other is layer and fid == ignore_fid:
+                continue
+            if not gbox.intersects(box):
+                continue
+            if g.intersects(geometry):
+                geometry = geometry.difference(g)
+                if geometry.isEmpty():
+                    break
         return geometry
 
     def _candidates(self, layer, geometry):
@@ -1240,12 +1259,32 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         return ok, feature
 
     def _digitize(self, layer, geometry):
-        geometry = self._avoidIntersections(geometry, layer)
+        geometry = self._avoidIntersections(geometry, layer, None, self._avoidBlockers(layer, geometry.boundingBox()))
         if geometry.isEmpty():
             self._warn(tr("The feature has been completely removed by the avoid intersections option."))
             return False
         ok, _ = self._addFeature(layer, geometry)
+        if ok:
+            self._topologicalPoints(geometry)
         return ok
+
+    def _topologicalPoints(self, geometry):
+        """Mirror the native topological editing: add the vertices of the new geometry to the
+        shared edges of every editable spatial layer when topological editing is enabled."""
+        try:
+            if geometry is None or geometry.isEmpty() or not QgsProject.instance().topologicalEditing():
+                return
+            for other in QgsProject.instance().mapLayers().values():
+                if not isinstance(other, QgsVectorLayer) or not other.isValid():
+                    continue
+                if not other.isSpatial() or not other.isEditable():
+                    continue
+                try:
+                    other.addTopologicalPoints(geometry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _addRing(self, layer, ring):
         features = self._candidates(layer, ring)
@@ -1264,6 +1303,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 if new_geometry is not None:
                     layer.changeGeometry(feature.id(), new_geometry)
         layer.endEditCommand()
+        self._topologicalPoints(ring)
         if deleted:
             self._info(tr("{} feature(s) entirely covered by the ring have been deleted.").format(deleted), 5)
         return True
@@ -1273,6 +1313,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         if not ok:
             return False
         cutter = new_feature.geometry() if new_feature is not None and new_feature.hasGeometry() else geometry
+        self._topologicalPoints(cutter)
         request = QgsFeatureRequest().setFilterRect(cutter.boundingBox())
         others = [f for f in layer.getFeatures(request)
                   if (new_feature is None or f.id() != new_feature.id())
@@ -1317,12 +1358,19 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         layer.beginEditCommand(tr("CatmullDigitize : Reshape added"))
         reshaped = 0
         polygon_layer = layer.geometryType() == Qgis.GeometryType.Polygon
+        # Avoid-intersection layers are queried once for the whole reshape (was once per candidate feature).
+        blockers = None
+        if polygon_layer and features:
+            big = features[0].geometry().boundingBox()
+            for other_feature in features[1:]:
+                big.combineExtentWith(other_feature.geometry().boundingBox())
+            blockers = self._avoidBlockers(layer, big)
         for feature in features:
             geometry = QgsGeometry(feature.geometry())
             if geometry.reshapeGeometry(reshape_line) != Qgis.GeometryOperationResult.Success:
                 continue
             if polygon_layer:
-                geometry = self._avoidIntersections(geometry, layer, feature.id())
+                geometry = self._avoidIntersections(geometry, layer, feature.id(), blockers)
                 if geometry.isEmpty():
                     continue
             geometry = self._coerce(geometry, layer)
@@ -1363,9 +1411,18 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         except (TypeError, ValueError):
             result, topology_points = layer.splitFeatures(points, topological), []
         if result == Qgis.GeometryOperationResult.Success and topological:
-            # add the new vertices to the neighbouring features (as the native split tool does)
+            # add the new vertices to the neighbouring features (as the native split tool does),
+            # including features of the other editable spatial layers (cross-layer topology)
+            others = [other for other in QgsProject.instance().mapLayers().values()
+                      if other is not layer and isinstance(other, QgsVectorLayer) and other.isValid()
+                      and other.isSpatial() and other.isEditable()]
             for point in topology_points:
                 layer.addTopologicalPoints(point)
+                for other in others:
+                    try:
+                        other.addTopologicalPoints(point)
+                    except Exception:
+                        pass
         if result == Qgis.GeometryOperationResult.Success:
             layer.endEditCommand()
             return True
