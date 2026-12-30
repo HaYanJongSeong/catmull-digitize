@@ -1406,7 +1406,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             best = None
             best_layer = None
             best_key = None
-            for other in self._editablePolygonLayers(layer):
+            for other in (layer,):
                 for neighbour in other.getFeatures(request):
                     if other is layer and neighbour.id() in changed_set:
                         continue
