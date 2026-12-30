@@ -1383,7 +1383,12 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             new = after.get(fid)
             if new is None:
                 continue
-            same = (old.area() == new.area() and old.equals(new))
+            # equals() is a strict comparison (vertex order included): reshapeGeometry can return
+            # Success while only re-ordering vertices, so compare topologically instead
+            try:
+                same = abs(old.area() - new.area()) <= 1e-9 and old.isGeosEqual(new)
+            except Exception:
+                same = abs(old.area() - new.area()) <= 1e-9
             if not same:
                 changed.append(fid)
         if not changed:
@@ -1483,8 +1488,8 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 # any area that was taken from a neighbour, so shared boundaries stay gap-free
                 try:
                     self._transferReshapedArea(layer, before, after)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._warn(tr("Topological reshape transfer failed: {}").format(exc))
                 self._nodeTopologicalPoints(layer)
             return True
         layer.destroyEditCommand()
