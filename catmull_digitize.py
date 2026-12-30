@@ -1362,16 +1362,36 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         self._bar().pushMessage(title, text, level=Qgis.MessageLevel.Warning, duration=5)
 
 
+    def _editablePolygonLayers(self, layer):
+        """The layer being reshaped plus every other editable polygon vector layer of the project."""
+        layers = [layer]
+        for other in QgsProject.instance().mapLayers().values():
+            if (other is not layer and isinstance(other, QgsVectorLayer) and other.isValid()
+                    and other.isEditable() and other.geometryType() == Qgis.GeometryType.Polygon):
+                layers.append(other)
+        return layers
+
     def _transferReshapedArea(self, layer, before, after):
         """Topological reshape: merge the area cut off by a reshape into the adjacent editable polygon
-        that overlaps/abuts it the most (largest overlap area, then shared boundary length, then own
-        area); subtract gained area from that neighbour."""
+        that shares the most boundary with it (largest overlap area first, then shared boundary length,
+        then the neighbour's own area). Features that reshapeGeometry touched but did not change are
+        still valid neighbours; overlay/container polygons that merely cover the strip are ignored."""
         if layer.geometryType() != Qgis.GeometryType.Polygon or not before:
             return
+        changed = []
         for fid, old in before.items():
             new = after.get(fid)
             if new is None:
                 continue
+            same = (old.area() == new.area() and old.equals(new))
+            if not same:
+                changed.append(fid)
+        if not changed:
+            return
+        changed_set = set(changed)
+        for fid in changed:
+            old = before[fid]
+            new = after[fid]
             lost = old.difference(new)
             gained = new.difference(old)
             if not lost.isEmpty() and lost.area() > 0:
@@ -1381,36 +1401,45 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             else:
                 continue
             delta_box = delta.boundingBox()
+            delta_area = delta.area()
             request = QgsFeatureRequest().setFilterRect(delta_box).setNoAttributes()
             best = None
+            best_layer = None
             best_key = None
-            for neighbour in layer.getFeatures(request):
-                if neighbour.id() in before or not neighbour.hasGeometry():
-                    continue
-                g = neighbour.geometry()
-                if not g.boundingBox().intersects(delta_box):
-                    continue
-                if mode == 'give' and not g.intersects(delta):
-                    continue
-                inter = g.intersection(delta)
-                if inter is None or inter.isEmpty():
-                    continue
-                if inter.area() > 0:
-                    key = (inter.area(), inter.length(), g.area())
-                else:
-                    key = (0.0, inter.length(), g.area())
-                if best_key is None or key > best_key:
-                    best_key = key
-                    best = neighbour
+            for other in self._editablePolygonLayers(layer):
+                for neighbour in other.getFeatures(request):
+                    if other is layer and neighbour.id() in changed_set:
+                        continue
+                    if not neighbour.hasGeometry():
+                        continue
+                    g = neighbour.geometry()
+                    if not g.boundingBox().intersects(delta_box):
+                        continue
+                    if mode == 'give' and not g.intersects(delta):
+                        continue
+                    inter = g.intersection(delta)
+                    if inter is None or inter.isEmpty():
+                        continue
+                    if inter.area() >= delta_area * 0.999:
+                        # a polygon that simply covers the strip (e.g. a map-sheet index layer) is not a neighbour
+                        continue
+                    if inter.area() > 0:
+                        key = (inter.area(), inter.length(), g.area())
+                    else:
+                        key = (0.0, inter.length(), g.area())
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best = neighbour
+                        best_layer = other
             if best is None or best_key is None or (best_key[0] <= 0 and best_key[1] <= 0):
                 continue
             nb = QgsGeometry(best.geometry())
             result = nb.combine(delta) if mode == 'give' else nb.difference(delta)
             if result.isEmpty():
                 continue
-            result = self._coerce(result, layer)
+            result = self._coerce(result, best_layer)
             if result is not None:
-                layer.changeGeometry(best.id(), result)
+                best_layer.changeGeometry(best.id(), result)
 
     def _reshape(self, layer, line):
         points = self._lineOf(line)
