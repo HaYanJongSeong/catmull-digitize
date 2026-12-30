@@ -1346,6 +1346,70 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             text = tr("The line does not intersect any feature.")
         self._bar().pushMessage(title, text, level=Qgis.MessageLevel.Warning, duration=5)
 
+
+    def _transferReshapedArea(self, layer, before, after):
+        """Topological reshape: when a reshaped polygon lost area, merge that area into the adjacent
+        editable polygon that shares the new boundary (and differ it away when area was gained)."""
+        if layer.geometryType() != Qgis.GeometryType.Polygon or not before:
+            return
+        bbox = None
+        for old in before.values():
+            b = old.boundingBox()
+            if bbox is None:
+                bbox = b
+            else:
+                bbox.combineExtentWith(b)
+        if bbox is None:
+            return
+        neighbours = [f for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(bbox).setNoAttributes())
+                      if f.id() not in before and f.hasGeometry()]
+        if not neighbours:
+            return
+        for fid, old in before.items():
+            new = after.get(fid)
+            if new is None:
+                continue
+            lost = old.difference(new)
+            gained = new.difference(old)
+            delta = None
+            mode = None
+            if not lost.isEmpty() and lost.area() > 0:
+                delta, mode = lost, 'give'
+            elif not gained.isEmpty() and gained.area() > 0:
+                delta, mode = gained, 'take'
+            if delta is None:
+                continue
+            delta_box = delta.boundingBox()
+            best = None
+            best_key = None
+            for neighbour in neighbours:
+                g = neighbour.geometry()
+                if not g.boundingBox().intersects(delta_box):
+                    continue
+                if mode == 'give' and not g.intersects(delta):
+                    continue
+                inter = g.intersection(delta)
+                if inter is None or inter.isEmpty():
+                    continue
+                # pick the neighbour with the largest overlap area; tie-break by shared boundary
+                # length, then by the neighbour's own area
+                if inter.area() > 0:
+                    key = (inter.area(), inter.length(), g.area())
+                else:
+                    key = (0.0, inter.length(), g.area())
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best = neighbour
+            if best is None or best_key is None or (best_key[0] <= 0 and best_key[1] <= 0):
+                continue
+            nb = QgsGeometry(best.geometry())
+            result = nb.combine(delta) if mode == 'give' else nb.difference(delta)
+            if result.isEmpty():
+                continue
+            result = self._coerce(result, layer)
+            if result is not None:
+                layer.changeGeometry(best.id(), result)
+
     def _reshape(self, layer, line):
         points = self._lineOf(line)
         if len(points) < 2:
@@ -1365,8 +1429,11 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             for other_feature in features[1:]:
                 big.combineExtentWith(other_feature.geometry().boundingBox())
             blockers = self._avoidBlockers(layer, big)
+        before = {}
+        after = {}
         for feature in features:
-            geometry = QgsGeometry(feature.geometry())
+            old_geometry = QgsGeometry(feature.geometry())
+            geometry = QgsGeometry(old_geometry)
             if geometry.reshapeGeometry(reshape_line) != Qgis.GeometryOperationResult.Success:
                 continue
             if polygon_layer:
@@ -1376,9 +1443,17 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             geometry = self._coerce(geometry, layer)
             if geometry is not None and layer.changeGeometry(feature.id(), geometry):
                 reshaped += 1
+                before[feature.id()] = old_geometry
+                after[feature.id()] = QgsGeometry(geometry)
         if reshaped:
             layer.endEditCommand()
             if QgsProject.instance().topologicalEditing():
+                # topological reshape: hand the cut-off area to the touching neighbour and take back
+                # any area that was taken from a neighbour, so shared boundaries stay gap-free
+                try:
+                    self._transferReshapedArea(layer, before, after)
+                except Exception:
+                    pass
                 # as the native reshape tool: add the vertices of the reshape line (the clicked nodes, not the
                 # sampled spline vertices) to the other editable layers
                 try:
