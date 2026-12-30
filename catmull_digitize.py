@@ -1383,17 +1383,12 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             new = after.get(fid)
             if new is None:
                 continue
-            # equals() is a strict comparison (vertex order included): reshapeGeometry can return
-            # Success while only re-ordering vertices, so compare topologically instead
-            try:
-                same = abs(old.area() - new.area()) <= 1e-9 and old.isGeosEqual(new)
-            except Exception:
-                same = abs(old.area() - new.area()) <= 1e-9
-            if not same:
+            # only an area change means the reshape really modified this feature (reshapeGeometry can
+            # return Success for neighbours whose geometry stays practically the same)
+            if abs(old.area() - new.area()) > 1e-9:
                 changed.append(fid)
         if not changed:
             return
-        changed_set = set(changed)
         for fid in changed:
             old = before[fid]
             new = after[fid]
@@ -1413,7 +1408,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             best_key = None
             for other in (layer,):
                 for neighbour in other.getFeatures(request):
-                    if other is layer and neighbour.id() in changed_set:
+                    if other is layer and neighbour.id() == fid:
                         continue
                     if not neighbour.hasGeometry():
                         continue
