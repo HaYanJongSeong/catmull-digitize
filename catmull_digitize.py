@@ -1265,8 +1265,23 @@ class CatmullDigitizeTool(QgsMapToolCapture):
             return False
         ok, _ = self._addFeature(layer, geometry)
         if ok:
-            self._topologicalPoints(geometry)
+            self._nodeTopologicalPoints(layer)
         return ok
+
+    def _nodeTopologicalPoints(self, layer):
+        """Add the clicked nodes of the current capture (not the sampled spline vertices) as topological
+        points, like the native digitizing tools. Dense spline vertices made this very slow."""
+        try:
+            raw = [QgsPointXY(n.x, n.y) for n in self.nodes]
+            if not raw:
+                return
+            xform = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), layer.crs(),
+                                           QgsProject.instance())
+            if not xform.isShortCircuited():
+                raw = [xform.transform(point) for point in raw]
+            self._topologicalPoints(QgsGeometry.fromMultiPointXY(raw))
+        except Exception:
+            pass
 
     def _topologicalPoints(self, geometry):
         """Mirror the native topological editing: add the vertices of the new geometry to the
@@ -1303,7 +1318,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 if new_geometry is not None:
                     layer.changeGeometry(feature.id(), new_geometry)
         layer.endEditCommand()
-        self._topologicalPoints(ring)
+        self._nodeTopologicalPoints(layer)
         if deleted:
             self._info(tr("{} feature(s) entirely covered by the ring have been deleted.").format(deleted), 5)
         return True
@@ -1313,7 +1328,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
         if not ok:
             return False
         cutter = new_feature.geometry() if new_feature is not None and new_feature.hasGeometry() else geometry
-        self._topologicalPoints(cutter)
+        self._nodeTopologicalPoints(layer)
         request = QgsFeatureRequest().setFilterRect(cutter.boundingBox())
         others = [f for f in layer.getFeatures(request)
                   if (new_feature is None or f.id() != new_feature.id())
@@ -1348,22 +1363,10 @@ class CatmullDigitizeTool(QgsMapToolCapture):
 
 
     def _transferReshapedArea(self, layer, before, after):
-        """Topological reshape: when a reshaped polygon lost area, merge that area into the adjacent
-        editable polygon that shares the new boundary (and differ it away when area was gained)."""
+        """Topological reshape: merge the area cut off by a reshape into the adjacent editable polygon
+        that overlaps/abuts it the most (largest overlap area, then shared boundary length, then own
+        area); subtract gained area from that neighbour."""
         if layer.geometryType() != Qgis.GeometryType.Polygon or not before:
-            return
-        bbox = None
-        for old in before.values():
-            b = old.boundingBox()
-            if bbox is None:
-                bbox = b
-            else:
-                bbox.combineExtentWith(b)
-        if bbox is None:
-            return
-        neighbours = [f for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(bbox).setNoAttributes())
-                      if f.id() not in before and f.hasGeometry()]
-        if not neighbours:
             return
         for fid, old in before.items():
             new = after.get(fid)
@@ -1371,18 +1374,19 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 continue
             lost = old.difference(new)
             gained = new.difference(old)
-            delta = None
-            mode = None
             if not lost.isEmpty() and lost.area() > 0:
                 delta, mode = lost, 'give'
             elif not gained.isEmpty() and gained.area() > 0:
                 delta, mode = gained, 'take'
-            if delta is None:
+            else:
                 continue
             delta_box = delta.boundingBox()
+            request = QgsFeatureRequest().setFilterRect(delta_box).setNoAttributes()
             best = None
             best_key = None
-            for neighbour in neighbours:
+            for neighbour in layer.getFeatures(request):
+                if neighbour.id() in before or not neighbour.hasGeometry():
+                    continue
                 g = neighbour.geometry()
                 if not g.boundingBox().intersects(delta_box):
                     continue
@@ -1391,8 +1395,6 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                 inter = g.intersection(delta)
                 if inter is None or inter.isEmpty():
                     continue
-                # pick the neighbour with the largest overlap area; tie-break by shared boundary
-                # length, then by the neighbour's own area
                 if inter.area() > 0:
                     key = (inter.area(), inter.length(), g.area())
                 else:
@@ -1454,18 +1456,7 @@ class CatmullDigitizeTool(QgsMapToolCapture):
                     self._transferReshapedArea(layer, before, after)
                 except Exception:
                     pass
-                # as the native reshape tool: add the vertices of the reshape line (the clicked nodes, not the
-                # sampled spline vertices) to the other editable layers
-                try:
-                    raw = [QgsPointXY(n.x, n.y) for n in self.nodes]
-                    if raw:
-                        xform = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), layer.crs(),
-                                                       QgsProject.instance())
-                        if not xform.isShortCircuited():
-                            raw = [xform.transform(point) for point in raw]
-                        self._topologicalPoints(QgsGeometry.fromMultiPointXY(raw))
-                except Exception:
-                    pass
+                self._nodeTopologicalPoints(layer)
             return True
         layer.destroyEditCommand()
         self._bar().pushMessage(tr("No feature reshaped"),
